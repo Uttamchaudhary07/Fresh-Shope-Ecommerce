@@ -24,8 +24,9 @@ const env = {
   MONGODB_URI: uri.href,
   JWT_ACCESS_SECRET: secret,
   PORT: String(port),
-  REDIS_URL: "",
+  REDIS_URL: "redis://127.0.0.1:6379",
   SMTP_HOST: "",
+  GOOGLE_CLIENT_ID: "",
   RAZORPAY_WEBHOOK_SECRET: secret,
   RAZORPAY_KEY_ID: "rzp_test_fixture",
   RAZORPAY_KEY_SECRET: secret,
@@ -760,4 +761,69 @@ test("serviceability selects the nearest store serving the confirmed postcode", 
     }),
     null,
   );
+});
+
+// Additional audit-only checks against isolated seeded MongoDB data.
+test("audit: password reset invalidates old credentials and sessions", async () => {
+  const email = "audit-reset@fresh.example";
+  const registration = await request("POST", "/auth/register", null, { email, name: "Audit customer", password: secret });
+  assert.equal(registration.status, 201);
+  const account = registration.data;
+  await ok("POST", "/auth/forgot", null, { email });
+  const link = await readFile(path.join(dir, ".local/mail", account.user.id + "-reset.txt"), "utf8");
+  const token = new URL(link).hash.slice(1);
+  const newPassword = randomBytes(32).toString("hex");
+  await ok("POST", "/auth/reset", null, { token, password: newPassword });
+  assert.equal((await request("POST", "/auth/reset", null, { token, password: newPassword })).status, 400);
+  assert.equal((await request("POST", "/auth/login", null, { email, password: secret })).status, 401);
+  assert.equal((await request("GET", "/orders", account.access)).status, 401);
+  assert.equal((await request("POST", "/auth/login", null, { email, password: newPassword })).status, 200);
+});
+
+test("audit: malformed signed payment events and unconfigured Google login", async () => {
+  assert.equal((await request("POST", "/auth/google", null, { credential: "invalid" })).status, 503);
+  const payload = { event: "payment.captured" };
+  const sig = createHmac("sha256", secret).update(JSON.stringify(payload)).digest("hex");
+  const malformed = await request("POST", "/payments/webhook", null, payload, { "x-razorpay-signature": sig });
+  const wrongContent = await fetch(base + "/api/v1/payments/webhook", { method: "POST", headers: { "Content-Type": "text/plain" }, body: "invalid" });
+  console.log("AUDIT_WEBHOOK", JSON.stringify({ signedMalformed: malformed.status, wrongContentType: wrongContent.status }));
+});
+
+test("audit: catalog load on seeded database", async () => {
+  for (const concurrency of [5, 20, 50, 100]) {
+    const samples = [];
+    const start = performance.now();
+    for (let batch = 0; batch < 3; batch++) {
+      await Promise.all(Array.from({ length: concurrency }, async () => {
+        const t = performance.now();
+        const r = await request("GET", "/products?limit=20");
+        samples.push({ ms: performance.now() - t, status: r.status, count: r.data?.length });
+      }));
+    }
+    const duration = performance.now() - start;
+    const times = samples.map(s => s.ms).sort((a,b) => a-b);
+    const errors = samples.filter(s => s.status !== 200 || s.count !== 20).length;
+    console.log("AUDIT_LOAD", JSON.stringify({ concurrency, requests: samples.length, errors, p95Ms: Math.round(times[Math.ceil(times.length * .95) - 1]), requestsPerSecond: Math.round(samples.length * 1000 / duration) }));
+    assert.equal(errors, 0);
+  }
+});
+
+test("audit: authentication rate limiting rejects excess requests", async () => {
+  const statuses = [];
+  for (let i=0; i<45; i++) statuses.push((await request("POST", "/auth/login", null, {})).status);
+  console.log("AUDIT_RATE_LIMIT", JSON.stringify({ rateLimited: statuses.filter(s => s === 429).length, requests: statuses.length }));
+  assert.ok(statuses.includes(429));
+});
+
+test("audit: real Redis presence and notification queue", async () => {
+  const { default: Redis } = await import("ioredis");
+  const redis = new Redis(env.REDIS_URL);
+  try {
+    assert.equal(await redis.ping(), "PONG");
+    const keys = await redis.keys("bull:market-notices:*");
+    console.log("AUDIT_REDIS", JSON.stringify({ queueKeys: keys.length }));
+    assert.ok(keys.length > 0);
+  } finally {
+    await redis.quit();
+  }
 });
